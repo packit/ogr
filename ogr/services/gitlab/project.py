@@ -3,12 +3,13 @@
 
 import logging
 import os
+import re
 from typing import Any, Optional, Union
 
 import gitlab
-from gitlab.exceptions import GitlabGetError
+from gitlab.exceptions import GitlabGetError, GitlabListError
+from gitlab.v4.objects import Group, ProjectCommit
 from gitlab.v4.objects import Project as GitlabObjectsProject
-from gitlab.v4.objects import ProjectCommit
 
 from ogr.abstract import (
     AccessLevel,
@@ -179,16 +180,215 @@ class GitlabProject(BaseGitProject):
             ),
         )
 
+    @staticmethod
+    def _protected_branch_matches(pattern: str, branch: str) -> bool:
+        """
+        Check whether a protected branch rule applies to the given branch.
+
+        GitLab supports only the `*` wildcard in protected branch names and it
+        matches any sequence of characters, including `/`.
+        """
+        regex = ".*".join(re.escape(part) for part in pattern.split("*"))
+        return re.fullmatch(regex, branch) is not None
+
+    @staticmethod
+    def _is_permission_error(ex: Union[GitlabGetError, GitlabListError]) -> bool:
+        """
+        Check whether the error was caused by the token not being permitted
+        to read the resource, as opposed to e.g. GitLab being unavailable.
+        """
+        return ex.response_code in (403, 404)
+
+    def _get_merge_rules(self, branch: Optional[str]) -> Optional[list[dict]]:
+        """
+        Get the protected branch rules that allow merging into the given branch.
+
+        Both ‹Allowed to merge› and ‹Allowed to push and merge› rules are
+        returned, because users allowed to push can merge too, even if they
+        are not allowed to merge explicitly.
+
+        All protected branch rules are listed and matched against the branch,
+        because a branch protected only by a wildcard rule (e.g. `release-*`)
+        cannot be fetched by its own name.
+
+        Args:
+            branch: Name of the branch.
+
+        Returns:
+            Access levels of all matching rules, or `None` if the branch is not
+            protected or the protection cannot be read due to insufficient
+            permissions (e.g. the token has only Guest access to a private
+            project). In both cases the default, role-based permissions apply.
+
+        Raises:
+            GitlabListError: For errors other than insufficient permissions,
+                e.g. when GitLab is unavailable, so that a transient failure
+                does not silently change the permissions.
+        """
+        if not branch:
+            logger.debug(f"{self} has no default branch, using role-based permissions")
+            return None
+
+        try:
+            protected_branches = self.gitlab_repo.protectedbranches.list(get_all=True)
+        except GitlabListError as ex:
+            if not self._is_permission_error(ex):
+                raise
+            logger.warning(
+                f"Cannot read protected branches of {self}, falling back to "
+                f"role-based permissions: {ex}",
+            )
+            return None
+
+        matching = [
+            protected_branch
+            for protected_branch in protected_branches
+            if self._protected_branch_matches(protected_branch.name, branch)
+        ]
+        if not matching:
+            return None
+
+        # GitLab applies the most permissive rule when multiple rules match
+        # the same branch, therefore we can join the allowed levels together.
+        return [
+            access_level
+            for protected_branch in matching
+            for access_levels in (
+                protected_branch.merge_access_levels,
+                protected_branch.push_access_levels,
+            )
+            for access_level in access_levels
+        ]
+
     def who_can_merge_pr(self) -> set[str]:
-        return set(
-            self._get_collaborators_with_given_access(
-                access_levels=[
-                    gitlab.const.DEVELOPER_ACCESS,
-                    gitlab.const.MAINTAINER_ACCESS,
-                    gitlab.const.OWNER_ACCESS,
-                ],
-            ),
+        """
+        Only the protection of the default branch is considered.
+
+        Returns:
+            Usernames of all users who are allowed to merge into the default
+            branch, as configured in its branch protection. If the default
+            branch is not protected or its protection cannot be read, project
+            members with at least Developer access are returned.
+        """
+        rules = self._get_merge_rules(self.default_branch)
+        if rules is None:
+            # Without branch protection, Developers and above can merge.
+            rules = [{"access_level": gitlab.const.DEVELOPER_ACCESS}]
+
+        members = self._get_project_members()
+        users: set[str] = set()
+        allowed_roles: list[int] = []
+        for rule in rules:
+            # Check other kinds of rules first, as they may also carry an
+            # ‹access_level› (‹null› for users and groups according to the
+            # API docs) that must not be interpreted as a role.
+            if rule.get("deploy_key_id") or rule.get("member_role_id"):
+                # Deploy keys are not users and custom roles (GitLab Ultimate)
+                # are not supported.
+                continue
+            if rule.get("user_id"):
+                if username := self._get_username(rule["user_id"], members):
+                    users.add(username)
+            elif rule.get("group_id"):
+                users.update(self._get_group_member_usernames(rule["group_id"]))
+            elif rule.get("access_level") in (
+                gitlab.const.DEVELOPER_ACCESS,
+                gitlab.const.MAINTAINER_ACCESS,
+            ):
+                # ‹No one› (0) and ‹Admin› (60) do not grant merge to members.
+                allowed_roles.append(rule["access_level"])
+
+        if allowed_roles:
+            lowest_role = min(allowed_roles)
+            users.update(
+                username
+                for _, username, access_level in members
+                if lowest_role <= access_level <= gitlab.const.OWNER_ACCESS
+            )
+
+        return users
+
+    def _get_username(
+        self,
+        user_id: int,
+        members: list[tuple[int, str, int]],
+    ) -> Optional[str]:
+        """
+        Get username of a user allowed to merge by a protected branch rule.
+
+        Such users must have access to the project, so they are looked up in
+        the project members first to avoid an extra request per rule.
+
+        Returns:
+            Username, or `None` if the user cannot be read by the token.
+        """
+        for member_id, username, _ in members:
+            if member_id == user_id:
+                return username
+
+        try:
+            return self.service.gitlab_instance.users.get(user_id).username
+        except GitlabGetError as ex:
+            if not self._is_permission_error(ex):
+                raise
+            logger.warning(f"Cannot get user {user_id} allowed to merge: {ex}")
+            return None
+
+    def _get_group(self, group_id: int) -> Optional[Group]:
+        """
+        Get a group allowed to merge by a protected branch rule.
+
+        Returns:
+            The group, or `None` if it cannot be read by the token.
+        """
+        try:
+            return self.service.gitlab_instance.groups.get(group_id)
+        except GitlabGetError as ex:
+            if not self._is_permission_error(ex):
+                raise
+            logger.warning(f"Cannot get group {group_id} allowed to merge: {ex}")
+            return None
+
+    def _get_group_member_usernames(self, group_id: int) -> set[str]:
+        """
+        Get usernames of members of a group allowed to merge by a protected
+        branch rule. Only direct members of the group are allowed to merge,
+        members inherited from parent groups are not.
+
+        Returns:
+            Usernames, empty if the group or its members cannot be read by
+            the token.
+        """
+        group = self._get_group(group_id)
+        if not group:
+            return set()
+
+        try:
+            return {member.username for member in group.members.list(get_all=True)}
+        except GitlabListError as ex:
+            if not self._is_permission_error(ex):
+                raise
+            logger.warning(f"Cannot list members of group {group_id}: {ex}")
+            return set()
+
+    def which_groups_can_merge_pr(self) -> set[str]:
+        """
+        Only groups explicitly named in the protection of the default branch
+        are returned (available only on paid GitLab plans), not all groups
+        the project is shared with.
+
+        Returns:
+            Full paths of groups that are explicitly allowed to merge into the
+            default branch. Empty if there are no such rules or the protection
+            cannot be read.
+        """
+        rules = self._get_merge_rules(self.default_branch)
+        groups = (
+            self._get_group(rule["group_id"])
+            for rule in rules or []
+            if rule.get("group_id")
         )
+        return {group.full_path for group in groups if group}
 
     def can_merge_pr(self, username) -> bool:
         return username in self.who_can_merge_pr()
@@ -212,6 +412,19 @@ class GitlabProject(BaseGitProject):
         Returns:
             List of usernames.
         """
+        return [
+            username
+            for _, username, access_level in self._get_project_members()
+            if access_level in access_levels
+        ]
+
+    def _get_project_members(self) -> list[tuple[int, str, int]]:
+        """
+        Get all project members, including the inherited ones.
+
+        Returns:
+            List of tuples `(user ID, username, access level)`.
+        """
         # TODO: Remove once ‹members_all› is available for all releases of ogr
         all_members = None
         if hasattr(self.gitlab_repo, "members_all"):
@@ -222,13 +435,11 @@ class GitlabProject(BaseGitProject):
         response = []
         for member in all_members:
             if isinstance(member, dict):
-                access_level = member["access_level"]
-                username = member["username"]
+                response.append(
+                    (member["id"], member["username"], member["access_level"]),
+                )
             else:
-                access_level = member.access_level
-                username = member.username
-            if access_level in access_levels:
-                response.append(username)
+                response.append((member.id, member.username, member.access_level))
         return response
 
     def add_user(self, user: str, access_level: AccessLevel) -> None:
