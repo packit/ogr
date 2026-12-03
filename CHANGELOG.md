@@ -1,3 +1,7 @@
+# 0.64.0
+
+- Forgejo API errors raised by ogr now carry the HTTP status code and Forgejo's error message (`ForgejoAPIException.forgejo_message`) without the response headers, and errors from paginated lists such as `get_pr_list()` are wrapped in ogr exceptions too. (#1022)
+
 # 0.63.1
 
 - Status checks are now supported for the Forgejo client via `ForgejoPullRequest.get_statuses()` (#1018)
