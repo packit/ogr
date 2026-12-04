@@ -1,5 +1,5 @@
 Name:           python-ogr
-Version:        0.63.1
+Version:        0.64.0
 Release:        1%{?dist}
 Summary:        One API for multiple git forges
 
@@ -47,6 +47,9 @@ One Git library to Rule!
 
 
 %changelog
+* Thu Dec 03 2026 Packit Team <hello@packit.dev> - 0.64.0-1
+- New upstream release 0.64.0
+
 * Mon Nov 23 2026 Packit Team <hello@packit.dev> - 0.63.1-1
 - New upstream release 0.63.1
 
