@@ -257,6 +257,54 @@ class GenericCommands(GitlabTests):
         assert self.project.can_merge_pr("lachmanfrantisek")
         assert not self.project.can_merge_pr("not_existing_user")
 
+    # The following public projects differ only in the protection of their
+    # default branch ‹main›. In each of them, ‹Kaustubh18111› is the owner and
+    # ‹daradekaustubdchess› is a Developer. When regenerating, use projects
+    # with the same setup (‹Allowed to merge› / ‹Allowed to push and merge›):
+    #   ogr-merge-maintainers      Maintainers / Maintainers
+    #   ogr-merge-developers       Developers + Maintainers / Maintainers
+    #   ogr-merge-noone            No one / No one
+    #   ogr-merge-push-developers  Maintainers / Developers + Maintainers
+    #   ogr-merge-unprotected      ‹main› is not protected
+
+    def _merge_permissions(self, repo):
+        project = self.service.get_project(namespace="Kaustubh18111", repo=repo)
+        return project.who_can_merge_pr()
+
+    def test_pr_permissions_protected_maintainers(self):
+        assert self._merge_permissions("ogr-merge-maintainers") == {"Kaustubh18111"}
+
+    def test_can_merge_pr_protected_maintainers(self):
+        project = self.service.get_project(
+            namespace="Kaustubh18111",
+            repo="ogr-merge-maintainers",
+        )
+        assert project.can_merge_pr("Kaustubh18111")
+        assert not project.can_merge_pr("daradekaustubdchess")
+        assert project.which_groups_can_merge_pr() == set()
+
+    def test_pr_permissions_protected_developers(self):
+        assert self._merge_permissions("ogr-merge-developers") == {
+            "Kaustubh18111",
+            "daradekaustubdchess",
+        }
+
+    def test_pr_permissions_protected_no_one(self):
+        assert self._merge_permissions("ogr-merge-noone") == set()
+
+    def test_pr_permissions_protected_push_developers(self):
+        # users allowed to push can merge too
+        assert self._merge_permissions("ogr-merge-push-developers") == {
+            "Kaustubh18111",
+            "daradekaustubdchess",
+        }
+
+    def test_pr_permissions_unprotected(self):
+        assert self._merge_permissions("ogr-merge-unprotected") == {
+            "Kaustubh18111",
+            "daradekaustubdchess",
+        }
+
     def test_is_private(self):
         # when regenerating this test with your gitlab token, use your own private repository
         private_project = self.service.get_project(namespace="jscotka", repo="private")
