@@ -215,7 +215,8 @@ class GitlabProject(BaseGitProject):
             branch: Name of the branch.
 
         Returns:
-            Access levels of all matching rules, or `None` if the branch is not
+            Access levels of all matching rules, those from ‹Allowed to push
+            and merge› marked with `is_push_rule`, or `None` if the branch is not
             protected or the protection cannot be read due to insufficient
             permissions (e.g. the token has only Guest access to a private
             project). In both cases the default, role-based permissions apply.
@@ -251,11 +252,11 @@ class GitlabProject(BaseGitProject):
         # GitLab applies the most permissive rule when multiple rules match
         # the same branch, therefore we can join the allowed levels together.
         return [
-            access_level
+            {**access_level, "is_push_rule": is_push_rule}
             for protected_branch in matching
-            for access_levels in (
-                protected_branch.merge_access_levels,
-                protected_branch.push_access_levels,
+            for is_push_rule, access_levels in (
+                (False, protected_branch.merge_access_levels),
+                (True, protected_branch.push_access_levels),
             )
             for access_level in access_levels
         ]
@@ -286,11 +287,25 @@ class GitlabProject(BaseGitProject):
                 # Deploy keys are not users and custom roles (GitLab Ultimate)
                 # are not supported.
                 continue
-            if rule.get("user_id"):
-                if username := self._get_username(rule["user_id"], members):
-                    users.add(username)
+            if user_id := rule.get("user_id"):
+                # Only project members can merge, even when named in a rule,
+                # and pushing also requires at least the Developer role.
+                minimal_level = (
+                    gitlab.const.DEVELOPER_ACCESS if rule.get("is_push_rule") else 0
+                )
+                users.update(
+                    username
+                    for member_id, username, access_level in members
+                    if member_id == user_id and access_level >= minimal_level
+                )
             elif rule.get("group_id"):
                 users.update(self._get_group_member_usernames(rule["group_id"]))
+            elif rule.get("access_level_description") in ("Group", "Deploy key"):
+                # The ID of a group or deploy key that the token cannot view
+                # is ‹null› and only this generic label tells it apart from
+                # a role. Checked after the IDs, as users and groups can have
+                # these names too.
+                continue
             elif rule.get("access_level") in (
                 gitlab.const.DEVELOPER_ACCESS,
                 gitlab.const.MAINTAINER_ACCESS,
@@ -308,31 +323,17 @@ class GitlabProject(BaseGitProject):
 
         return users
 
-    def _get_username(
-        self,
-        user_id: int,
-        members: list[tuple[int, str, int]],
-    ) -> Optional[str]:
+    def _group_can_be_allowed_to_merge(self, group_id: int) -> bool:
         """
-        Get username of a user allowed to merge by a protected branch rule.
-
-        Such users must have access to the project, so they are looked up in
-        the project members first to avoid an extra request per rule.
-
-        Returns:
-            Username, or `None` if the user cannot be read by the token.
+        A group named in a protected branch rule is effective only if the
+        project is shared with it with at least the Developer role. Ownership
+        of the project by the group or its parent is not enough.
         """
-        for member_id, username, _ in members:
-            if member_id == user_id:
-                return username
-
-        try:
-            return self.service.gitlab_instance.users.get(user_id).username
-        except GitlabGetError as ex:
-            if not self._is_permission_error(ex):
-                raise
-            logger.warning(f"Cannot get user {user_id} allowed to merge: {ex}")
-            return None
+        return any(
+            share["group_id"] == group_id
+            and share["group_access_level"] >= gitlab.const.DEVELOPER_ACCESS
+            for share in self.gitlab_repo.attributes.get("shared_with_groups", [])
+        )
 
     def _get_group(self, group_id: int) -> Optional[Group]:
         """
@@ -352,19 +353,27 @@ class GitlabProject(BaseGitProject):
     def _get_group_member_usernames(self, group_id: int) -> set[str]:
         """
         Get usernames of members of a group allowed to merge by a protected
-        branch rule. Only direct members of the group are allowed to merge,
-        members inherited from parent groups are not.
+        branch rule. Only direct members of the group with at least the
+        Developer role in it are allowed to merge, members inherited from
+        parent groups are not.
 
         Returns:
             Usernames, empty if the group or its members cannot be read by
             the token.
         """
+        if not self._group_can_be_allowed_to_merge(group_id):
+            return set()
+
         group = self._get_group(group_id)
         if not group:
             return set()
 
         try:
-            return {member.username for member in group.members.list(get_all=True)}
+            return {
+                member.username
+                for member in group.members.list(get_all=True)
+                if member.access_level >= gitlab.const.DEVELOPER_ACCESS
+            }
         except GitlabListError as ex:
             if not self._is_permission_error(ex):
                 raise
@@ -375,7 +384,8 @@ class GitlabProject(BaseGitProject):
         """
         Only groups explicitly named in the protection of the default branch
         are returned (available only on paid GitLab plans), not all groups
-        the project is shared with.
+        the project is shared with. A named group is returned only if the
+        project is shared with it with at least the Developer role.
 
         Returns:
             Full paths of groups that are explicitly allowed to merge into the
@@ -387,6 +397,7 @@ class GitlabProject(BaseGitProject):
             self._get_group(rule["group_id"])
             for rule in rules or []
             if rule.get("group_id")
+            and self._group_can_be_allowed_to_merge(rule["group_id"])
         )
         return {group.full_path for group in groups if group}
 

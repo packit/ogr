@@ -26,13 +26,32 @@ ADMINS = {"access_level": 60, "user_id": None, "group_id": None}
 
 # Rules for specific users and groups (paid plans only) could not be observed
 # on gitlab.com; the shape follows the API docs, where ‹access_level› is null.
-USER_RULE = {"access_level": None, "user_id": 123, "group_id": None}
+USER_RULE = {"access_level": None, "user_id": 4, "group_id": None}
 GROUP_RULE = {"access_level": None, "user_id": None, "group_id": 456}
-MEMBER_USER_RULE = {"access_level": None, "user_id": 4, "group_id": None}
+NON_MEMBER_RULE = {"access_level": None, "user_id": 123, "group_id": None}
 # Defensive: such rules must not grant anything by their ‹access_level›
-USER_RULE_WITH_LEVEL = {"access_level": 40, "user_id": 123, "group_id": None}
+USER_RULE_WITH_LEVEL = {"access_level": 40, "user_id": 4, "group_id": None}
 # Only in ‹push_access_levels›, deploy keys are not users
 DEPLOY_KEY_RULE = {"access_level": 40, "deploy_key_id": 7, "user_id": None}
+DEVELOPER_USER_RULE = {"access_level": None, "user_id": 3, "group_id": None}
+# Names of users and groups are free text
+USER_RULE_NAMED_LIKE_A_LABEL = {**USER_RULE, "access_level_description": "Group"}
+GROUP_RULE_NAMED_LIKE_A_LABEL = {
+    **GROUP_RULE,
+    "access_level_description": "Deploy key",
+}
+# The token cannot view the group or deploy key, so its ID is ‹null›
+HIDDEN_GROUP_RULE = {
+    "access_level": 40,
+    "access_level_description": "Group",
+    "user_id": None,
+    "group_id": None,
+}
+HIDDEN_DEPLOY_KEY_RULE = {
+    "access_level": 40,
+    "access_level_description": "Deploy key",
+    "deploy_key_id": None,
+}
 # Custom roles (GitLab Ultimate) are not supported
 CUSTOM_ROLE_RULE = {"access_level": 30, "member_role_id": 9, "user_id": None}
 
@@ -49,17 +68,27 @@ def make_group(group_id):
     return flexmock(
         full_path=f"group-{group_id}",
         members=flexmock(
-            list=lambda **_: [flexmock(username=f"group-{group_id}-member")],
+            list=lambda **_: [
+                flexmock(username=f"group-{group_id}-member", access_level=30),
+                flexmock(username=f"group-{group_id}-reporter", access_level=20),
+            ],
         ),
     )
+
+
+def share(group_id, access_level=30):
+    return {"group_id": group_id, "group_access_level": access_level}
+
+
+DEFAULT_SHARES = (share(456),)
 
 
 def make_project(
     protected_branches=None,
     list_error=None,
     default_branch="main",
-    users=None,
     groups=None,
+    shared_with_groups=DEFAULT_SHARES,
 ):
     protectedbranches = flexmock()
     if list_error:
@@ -70,12 +99,14 @@ def make_project(
         )
 
     gitlab_repo = flexmock(
-        attributes={"default_branch": default_branch},
+        attributes={
+            "default_branch": default_branch,
+            "shared_with_groups": list(shared_with_groups),
+        },
         protectedbranches=protectedbranches,
         members_all=flexmock(list=lambda **_: MEMBERS),
     )
     gitlab_instance = flexmock(
-        users=users or flexmock(get=lambda uid: flexmock(username=f"user-{uid}")),
         groups=groups or flexmock(get=make_group),
     )
     return GitlabProject(
@@ -118,8 +149,23 @@ def make_project(
         ),
         pytest.param(
             [protected_branch("main", NO_ONE, push=[USER_RULE])],
-            {"user-123"},
-            id="specific-user-push",
+            set(),
+            id="specific-reporter-push",
+        ),
+        pytest.param(
+            [protected_branch("main", NO_ONE, push=[DEVELOPER_USER_RULE])],
+            {"developer"},
+            id="specific-developer-push",
+        ),
+        pytest.param(
+            [protected_branch("main", USER_RULE_NAMED_LIKE_A_LABEL)],
+            {"reporter"},
+            id="user-named-group",
+        ),
+        pytest.param(
+            [protected_branch("main", GROUP_RULE_NAMED_LIKE_A_LABEL)],
+            {"group-456-member"},
+            id="group-named-deploy-key",
         ),
         pytest.param(
             [protected_branch("main", NO_ONE, push=[DEPLOY_KEY_RULE])],
@@ -130,6 +176,21 @@ def make_project(
             [protected_branch("main", CUSTOM_ROLE_RULE)],
             set(),
             id="custom-role",
+        ),
+        pytest.param(
+            [protected_branch("main", HIDDEN_GROUP_RULE)],
+            set(),
+            id="hidden-group",
+        ),
+        pytest.param(
+            [protected_branch("main", NO_ONE, push=[HIDDEN_DEPLOY_KEY_RULE])],
+            set(),
+            id="hidden-deploy-key",
+        ),
+        pytest.param(
+            [protected_branch("main", NON_MEMBER_RULE)],
+            set(),
+            id="user-who-is-not-a-member",
         ),
         pytest.param([protected_branch("main", ADMINS)], set(), id="admins-only"),
         pytest.param(
@@ -149,12 +210,12 @@ def make_project(
         ),
         pytest.param(
             [protected_branch("main", USER_RULE)],
-            {"user-123"},
+            {"reporter"},
             id="specific-user",
         ),
         pytest.param(
             [protected_branch("main", USER_RULE_WITH_LEVEL)],
-            {"user-123"},
+            {"reporter"},
             id="specific-user-access-level-ignored",
         ),
         pytest.param(
@@ -164,12 +225,12 @@ def make_project(
         ),
         pytest.param(
             [protected_branch("main", MAINTAINERS, USER_RULE)],
-            {"owner", "maintainer", "user-123"},
+            {"owner", "maintainer", "reporter"},
             id="role-and-specific-user",
         ),
         pytest.param(
             [protected_branch("main", NO_ONE, USER_RULE, GROUP_RULE)],
-            {"user-123", "group-456-member"},
+            {"reporter", "group-456-member"},
             id="no-one-and-specific-user-and-group",
         ),
     ],
@@ -179,27 +240,22 @@ def test_who_can_merge_pr(protected_branches, expected):
     assert project.who_can_merge_pr() == expected
 
 
-def test_who_can_merge_pr_specific_user_from_members():
-    users = flexmock()
-    users.should_receive("get").never()
-    project = make_project([protected_branch("main", MEMBER_USER_RULE)], users=users)
-
-    assert project.who_can_merge_pr() == {"reporter"}
-
-
-def test_who_can_merge_pr_skips_inaccessible_user(caplog):
-    users = flexmock()
-    users.should_receive("get").and_raise(
-        GitlabGetError(response_code=404, error_message="404 Not found"),
-    )
+@pytest.mark.parametrize(
+    "shared_with_groups",
+    [
+        pytest.param([], id="not-shared"),
+        pytest.param([share(456, access_level=20)], id="shared-as-reporter"),
+        pytest.param([share(789)], id="another-group-shared"),
+    ],
+)
+def test_group_without_developer_access_to_project(shared_with_groups):
     project = make_project(
-        [protected_branch("main", MAINTAINERS, USER_RULE)],
-        users=users,
+        [protected_branch("main", GROUP_RULE)],
+        shared_with_groups=shared_with_groups,
     )
 
-    with caplog.at_level(logging.WARNING):
-        assert project.who_can_merge_pr() == {"owner", "maintainer"}
-    assert "Cannot get user 123" in caplog.text
+    assert project.who_can_merge_pr() == set()
+    assert project.which_groups_can_merge_pr() == set()
 
 
 def test_who_can_merge_pr_skips_inaccessible_group(caplog):
@@ -328,13 +384,11 @@ def failing_get(error):
     return manager
 
 
-@pytest.mark.parametrize("manager", ["users", "groups"])
-def test_who_can_merge_pr_does_not_skip_on_server_error(manager):
-    rule = USER_RULE if manager == "users" else GROUP_RULE
+def test_who_can_merge_pr_does_not_skip_group_on_server_error():
     error = GitlabGetError(response_code=502, error_message="Bad Gateway")
     project = make_project(
-        [protected_branch("main", rule)],
-        **{manager: failing_get(error)},
+        [protected_branch("main", GROUP_RULE)],
+        groups=failing_get(error),
     )
 
     with pytest.raises(GitForgeInternalError):
@@ -342,7 +396,7 @@ def test_who_can_merge_pr_does_not_skip_on_server_error(manager):
 
 
 def test_who_can_merge_pr_with_dict_members():
-    project = make_project([protected_branch("main", MAINTAINERS, MEMBER_USER_RULE)])
+    project = make_project([protected_branch("main", MAINTAINERS, USER_RULE)])
     project.gitlab_repo.members_all = flexmock(
         list=lambda **_: [
             {"id": m.id, "username": m.username, "access_level": m.access_level}
